@@ -31,9 +31,14 @@ from dataclasses import dataclass
 from fractions import Fraction
 import heapq
 import itertools
+import math
+import time
 from typing import Any
 
 HEADER_BYTES = 14
+
+# 单批帧数上限：网管长相机记录（原演练页上限 400，扩容到 2 万）。
+MAX_FRAMES = 20_000
 
 PORT_LABELS = {0: "A", 1: "B"}
 
@@ -78,6 +83,94 @@ class SimError(ValueError):
     """输入不合法或不满足仿真前提。"""
 
 
+class IndexedMinHeap:
+    """带 fid 位置索引的最小堆（选帧索引）。
+
+    * 每个 fid 在堆中至多一条记录，支持 ``push`` / ``pop_min`` / ``discard``，
+      单次操作 O(log k)，k 为当前成员数；
+    * ``peak`` 记录堆长历史峰值，供大批次核验「候选记录峰值」；
+    * 堆内只保留当前仍有资格被选的帧，额外空间 O(k)，k 随**当前占槽帧数**
+      增长，而不是随批次总帧数 n 增长。
+    """
+
+    __slots__ = ("_h", "_pos", "peak")
+
+    def __init__(self) -> None:
+        self._h: list[tuple[tuple[Any, ...], str]] = []
+        self._pos: dict[str, int] = {}
+        self.peak = 0
+
+    def __len__(self) -> int:
+        return len(self._h)
+
+    def __contains__(self, fid: object) -> bool:
+        return fid in self._pos
+
+    def peek(self) -> tuple[tuple[Any, ...], str] | None:
+        return self._h[0] if self._h else None
+
+    def _swap(self, i: int, j: int) -> None:
+        self._h[i], self._h[j] = self._h[j], self._h[i]
+        self._pos[self._h[i][1]] = i
+        self._pos[self._h[j][1]] = j
+
+    def _sift_up(self, i: int) -> None:
+        h = self._h
+        while i > 0:
+            p = (i - 1) >> 1
+            if h[p][0] <= h[i][0]:
+                break
+            self._swap(p, i)
+            i = p
+
+    def _sift_down(self, i: int) -> None:
+        h = self._h
+        n = len(h)
+        while True:
+            left = i * 2 + 1
+            right = left + 1
+            m = i
+            if left < n and h[left][0] < h[m][0]:
+                m = left
+            if right < n and h[right][0] < h[m][0]:
+                m = right
+            if m == i:
+                break
+            self._swap(i, m)
+            i = m
+
+    def push(self, key: tuple[Any, ...], fid: str) -> None:
+        if fid in self._pos:
+            raise ValueError(f"选帧索引中已存在 {fid}")
+        self._pos[fid] = len(self._h)
+        self._h.append((key, fid))
+        self._sift_up(len(self._h) - 1)
+        if len(self._h) > self.peak:
+            self.peak = len(self._h)
+
+    def pop_min(self) -> tuple[tuple[Any, ...], str]:
+        key, fid = self._h[0]
+        last_key, last_fid = self._h.pop()
+        self._pos.pop(fid, None)
+        if self._h:
+            self._h[0] = (last_key, last_fid)
+            self._pos[last_fid] = 0
+            self._sift_down(0)
+        return key, fid
+
+    def discard(self, fid: str) -> None:
+        """按 fid 任意位置删除一条记录（帧失效/开传时调用）；不存在则空操作。"""
+        i = self._pos.pop(fid, None)
+        if i is None:
+            return
+        last_key, last_fid = self._h.pop()
+        if i < len(self._h):
+            self._h[i] = (last_key, last_fid)
+            self._pos[last_fid] = i
+            self._sift_up(i)
+            self._sift_down(i)
+
+
 @dataclass(frozen=True)
 class Config:
     rate_a: Fraction   # 入口 A 线速，Mbps
@@ -105,6 +198,7 @@ class Frame:
     rx_end: Fraction
     ready_cut: Fraction
     ready_saf: Fraction
+    order: int = 0          # 在输入批次 frames 列表中的序号（同键兜底，等价旧 min 的列表序）
 
     # 运行期状态
     admitted: bool = False
@@ -263,8 +357,8 @@ def parse_payload(payload: dict[str, Any]) -> tuple[Config, list[FrameSpec]]:
     raw_frames = payload.get("frames")
     if not isinstance(raw_frames, list) or not raw_frames:
         raise SimError("至少需要填写一帧（两个入口的帧都可以）")
-    if len(raw_frames) > 400:
-        raise SimError("单次演练最多 400 帧")
+    if len(raw_frames) > MAX_FRAMES:
+        raise SimError(f"单次演练最多 {MAX_FRAMES:,} 帧（当前 {len(raw_frames):,} 帧），请拆分批次")
 
     specs: list[FrameSpec] = []
     counters = {0: 0, 1: 0}
@@ -330,7 +424,7 @@ def check_overlap_with_rates(specs: list[FrameSpec], cfg: Config) -> None:
 
 def build_frames(specs: list[FrameSpec], cfg: Config) -> list[Frame]:
     frames: list[Frame] = []
-    for sp in specs:
+    for order, sp in enumerate(specs):
         rate_in = cfg.rate_a if sp.port == 0 else cfg.rate_b
         rx_dur = Fraction(sp.length * 8) / (rate_in * 1000)          # ms
         hdr_dur = Fraction(HEADER_BYTES * 8) / (rate_in * 1000)   # ms
@@ -341,22 +435,55 @@ def build_frames(specs: list[FrameSpec], cfg: Config) -> list[Frame]:
             rx_end=sp.t0 + rx_dur,
             ready_cut=sp.t0 + hdr_dur,
             ready_saf=sp.t0 + rx_dur,
+            order=order,
         ))
     return frames
 
 
 def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
-    """跑单个模式，返回含逐帧结果、槽位曲线与汇总的 dict（时间仍为 Fraction）。"""
+    """跑单个模式，返回含逐帧结果、槽位曲线与汇总的 dict（时间仍为 Fraction）。
+
+    选帧实现（20k 帧长批次）
+    -----------------------
+    旧实现的 ``pump`` 每次都全量扫描 ``frames``、``pick_eviction_victim`` 全量
+    扫描在槽集合，最坏 O(n²)。本实现保留**完全相同的事件主循环、同刻相位与
+    tie-break 键**，只把两处选帧换成带位置索引的最小堆 :class:`IndexedMinHeap`：
+
+    * ``ready_heap``：已到可发时刻且仍有资格（已准入/未丢/未开传）的帧，
+      键 = ``(可发时刻, t0, 入口, 行号, 输入序)``，与旧 pump 的 min 键一致；
+    * ``evict_heap``：当前在槽且未开传、未丢的帧，
+      键 = ``(t0, 入口, 行号, 输入序)``，与旧抢占 min 键一致。
+
+    每帧在每个索引中至多一条记录，状态迁移（开传/丢弃/释放）即时摘除，
+    故选帧总开销 O(n log n)，索引额外空间 O(当前占槽帧数)。
+    """
     if mode not in (MODE_SAF, MODE_CUT):
         raise SimError(f"未知模式 {mode!r}")
+    perf_start = time.perf_counter()
     frames = build_frames(specs, cfg)
     by_id = {f.fid: f for f in frames}
 
-    heap: list[tuple[Fraction, int, int, str, str]] = []
-    tick = itertools.count()
+    # 精确整数刻度：所有会进入堆键的时刻（预排的到达/收齐/帧头时刻，以及
+    # 出口发送时长）的分母都整除 D，于是 t -> t*D 是单调且单射的整数映射。
+    # 堆键改用 int 刻度后，堆比较是 C 级整数比较而非 Fraction 交叉相乘，
+    # 排序/同刻判定与直接用 Fraction 键完全等价（差分核对见 scripts/diff_engines.py）。
+    common_den = 1
+    for f in frames:
+        for tf in (f.t0, f.hdr_end, f.rx_end,
+                   Fraction(f.length * 8) / (cfg.rate_e * 1000)):
+            common_den = common_den * tf.denominator // math.gcd(common_den, tf.denominator)
+
+    def to_tick(t: Fraction) -> int:
+        return t.numerator * (common_den // t.denominator)
+
+    def from_tick(tk: int) -> Fraction:
+        return Fraction(tk, common_den)
+
+    heap: list[tuple[int, int, int, str, str]] = []
+    seq_counter = itertools.count()
 
     def schedule(t: Fraction, phase: int, kind: str, fid: str) -> None:
-        heapq.heappush(heap, (t, phase, next(tick), kind, fid))
+        heapq.heappush(heap, (to_tick(t), phase, next(seq_counter), kind, fid))
 
     # 预排事件：到达（相位最晚）、整帧收齐 CRC、直通帧头收齐
     for f in frames:
@@ -373,6 +500,19 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
     # (时刻 ms, 当时占用槽数)；每次占用数变化都记一条，同刻多条按处理顺序排列
     occupancy: list[tuple[Fraction, int]] = [(Fraction(0), 0)]
 
+    # ---- 选帧索引（空间随当前占槽帧数增长；peak 供候选记录峰值核验） ----
+    ready_heap = IndexedMinHeap()
+    evict_heap = IndexedMinHeap()
+
+    def tx_key(f: Frame) -> tuple[Any, ...]:
+        # 前两键用公共分母整数刻度（与旧 Fraction 键同序）；末位 order 仅在
+        # 前三键完全相同时兜底（实际数据中前三键已唯一），等价旧 min 的列表序。
+        return (to_tick(f.ready_time(mode)), to_tick(f.t0),
+                f.spec.port, f.spec.row, f.order)
+
+    def evict_key(f: Frame) -> tuple[Any, ...]:
+        return (to_tick(f.t0), f.spec.port, f.spec.row, f.order)
+
     def record_occupancy(t: Fraction) -> None:
         nonlocal peak_slots
         occupancy.append((t, used))
@@ -386,6 +526,9 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
             used -= 1
             f.release_time = t
             record_occupancy(t)
+        # 帧离开槽位（发完/丢弃）：同步摘除两个选帧索引中的记录（幂等）
+        evict_heap.discard(f.fid)
+        ready_heap.discard(f.fid)
 
     def drop_frame(f: Frame, t: Fraction, result: str, reason: str) -> None:
         f.dropped = True
@@ -395,39 +538,72 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
         f.drop_time = t
         release_slot(f, t)
 
+    def admit_frame(f: Frame, t: Fraction) -> None:
+        """新帧准入：占 1 槽并进入抢占候选索引（到达时刻必未开传）。"""
+        nonlocal used
+        f.admitted = True
+        occupied.add(f.fid)
+        used += 1
+        evict_heap.push(evict_key(f), f.fid)
+        record_occupancy(t)
+
+    def mark_ready(f: Frame) -> None:
+        """帧到达本模式的可发时刻且仍可排队时，放入出口选帧索引。"""
+        if (f.admitted and not f.dropped and f.tx_start is None
+                and f.fid not in ready_heap):
+            ready_heap.push(tx_key(f), f.fid)
+
     egress_current: str | None = None
 
     def pick_eviction_victim() -> Frame | None:
-        candidates = [
-            by_id[fid] for fid in occupied
-            if by_id[fid].tx_start is None and not by_id[fid].dropped
-        ]
-        if not candidates:
-            return None
-        # “旧帧”= 首字节到达最早；同刻按入口 A 先于 B、再按行号
-        return min(candidates, key=lambda f: (f.t0, f.spec.port, f.spec.row))
+        # 堆顶即旧 min(candidates, key=(t0, port, row)) 的结果；
+        # 正常路径下失效记录已在状态迁移时摘除，这里再做防御性清理。
+        while True:
+            top = evict_heap.peek()
+            if top is None:
+                return None
+            _key, fid = top
+            f = by_id[fid]
+            if f.fid in occupied and f.tx_start is None and not f.dropped:
+                return f
+            evict_heap.pop_min()
+
+    def start_tx(f: Frame, t: Fraction) -> None:
+        nonlocal egress_current
+        dur = Fraction(f.length * 8) / (cfg.rate_e * 1000)  # 出口连续发完
+        f.tx_start = t
+        f.tx_duration = dur
+        f.tx_end = t + dur
+        egress_current = f.fid
+        # 已开传的帧不能再被抢占：立即移出抢占索引；
+        # 出口索引中的本帧记录已由 pump 的 pop_min 取出，此处幂等兜底。
+        evict_heap.discard(f.fid)
+        ready_heap.discard(f.fid)
+        schedule(f.tx_end, PHASE_TX_DONE, "tx_done", f.fid)
 
     def pump(t: Fraction) -> None:
-        """出口空闲时，按可发时刻先后启动所有已就绪帧（每次最多启动一帧）。"""
+        """出口空闲时，按可发时刻先后启动一帧（每次最多启动一帧，与旧实现同）。"""
         nonlocal egress_current
         while egress_current is None:
-            candidates = [
-                f for f in frames
-                if f.admitted and not f.dropped and f.tx_start is None
-                and f.ready_time(mode) <= t
-            ]
-            if not candidates:
+            # 先清掉堆顶的失效记录（已丢/已开传/未准入）
+            while ready_heap:
+                _key, fid = ready_heap.peek()  # type: ignore[misc]
+                f = by_id[fid]
+                if f.admitted and not f.dropped and f.tx_start is None:
+                    break
+                ready_heap.pop_min()
+            if not ready_heap:
                 break
-            f = min(
-                candidates,
-                key=lambda x: (x.ready_time(mode), x.t0, x.spec.port, x.spec.row),
-            )
-            dur = Fraction(f.length * 8) / (cfg.rate_e * 1000)  # 出口连续发完
-            f.tx_start = t
-            f.tx_duration = dur
-            f.tx_end = t + dur
-            egress_current = f.fid
-            schedule(f.tx_end, PHASE_TX_DONE, "tx_done", f.fid)
+            key, fid = ready_heap.peek()  # type: ignore[misc]
+            if key[0] > to_tick(t):
+                # 堆顶的最早可发时刻都在未来：本刻没有可开传帧
+                break
+            _key, fid = ready_heap.pop_min()
+            f = by_id[fid]
+            if not (f.admitted and not f.dropped and f.tx_start is None
+                    and f.ready_time(mode) <= t):
+                continue  # 同批相位处理后已失效，取下一候选
+            start_tx(f, t)
 
     def handle_tx_done(f: Frame, t: Fraction) -> None:
         nonlocal egress_current
@@ -451,6 +627,9 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
             return  # 已被抢占丢弃，收齐事件作废
         f.crc_known = True
         if f.crc_ok:
+            # 存储转发的可发时刻正是整帧收齐；直通下 ready 事件已入堆，
+            # mark_ready 的去重保证只入一次。
+            mark_ready(f)
             return
         # 坏帧
         if f.tx_start is None:
@@ -463,13 +642,14 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
             f.result = ST_BAD_RX_DROP
         # 若正在发送（result 仍是发送中态），tx_done 处理会盖成接收端丢弃
 
+    def handle_ready(f: Frame) -> None:
+        # 直通模式 14 字节帧头收齐：进入出口选帧索引（调度仍在批末 pump）
+        mark_ready(f)
+
     def handle_arrive(f: Frame, t: Fraction) -> None:
         nonlocal used
         if used < cfg.slots:
-            f.admitted = True
-            occupied.add(f.fid)
-            used += 1
-            record_occupancy(t)
+            admit_frame(f, t)
             return
 
         # 槽满
@@ -497,18 +677,16 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
             f"腾出 1 槽接收新帧 {f.fid}",
         )
         victim.victim_of = f.fid
-        f.admitted = True
-        occupied.add(f.fid)
-        used += 1
-        record_occupancy(t)
+        admit_frame(f, t)
 
     # ---------------- 事件主循环：同一时刻成批处理，相位由堆元组保证 ------
     while heap:
-        t = heap[0][0]
-        batch: list[tuple[Fraction, int, int, str, str]] = []
-        while heap and heap[0][0] == t:
+        t_tick = heap[0][0]
+        t = from_tick(t_tick)  # 还原精确 Fraction 时刻供 handler / 占槽记录使用
+        batch: list[tuple[int, int, int, str, str]] = []
+        while heap and heap[0][0] == t_tick:
             batch.append(heapq.heappop(heap))
-        for _t, _phase, _seq, kind, fid in batch:
+        for _tk, _phase, _seq, kind, fid in batch:
             f = by_id[fid]
             if kind == "tx_done":
                 handle_tx_done(f, t)
@@ -517,14 +695,17 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
             elif kind == "arrive":
                 handle_arrive(f, t)
             elif kind == "ready":
-                pass  # 帧头收齐仅作为唤醒点，调度统一在批末 pump
+                handle_ready(f)
         pump(t)
 
+    elapsed_ms = (time.perf_counter() - perf_start) * 1000.0
     return {
         "mode": mode,
         "frames": frames,
         "occupancy": occupancy,
         "peak_slots": peak_slots,
+        "index_peak": {"ready": ready_heap.peak, "evict": evict_heap.peak},
+        "elapsed_ms": elapsed_ms,
     }
 
 
@@ -623,6 +804,10 @@ def serialize_result(sim: dict[str, Any], cfg: Config) -> dict[str, Any]:
         "evicted_ids": ids_with(ST_EVICTED),
         "peak_slots": sim["peak_slots"],
         "slots": cfg.slots,
+        # 选帧索引候选记录峰值（ready=出口待发堆，evict=可抢占旧帧堆）与引擎耗时
+        "index_peak_ready": sim.get("index_peak", {}).get("ready"),
+        "index_peak_evict": sim.get("index_peak", {}).get("evict"),
+        "engine_elapsed_ms": round(sim.get("elapsed_ms", 0.0), 3),
         "bad_egress_occupy_ms": _num(bad_occupy) or 0.0,
         "bad_egress_max_ms": _num(max((f.tx_duration for f in bad_rx), default=Fraction(0))) or 0.0,
         "egress_busy_ms": _num(egress_busy) or 0.0,

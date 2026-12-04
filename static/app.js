@@ -13,6 +13,10 @@ const STATUS_META = {
   evicted:                { label: '槽满·被抢占丢弃',        bar: '#ea580c', text: '#c2410c' },
 };
 
+// 超过该帧数时，逐帧甘特改为按状态合并绘制的大批次概览图；明细表始终分页。
+const FULL_CHART_MAX = 500;
+const MAX_BATCH_FRAMES = 20000;
+
 const state = {
   rates: { a: '100', b: '100', e: '100' },
   slots: '4',
@@ -25,6 +29,13 @@ let lastResult = null;
 let activeMode = 'cut';
 let initialRunDone = false;
 let runSeq = 0;
+
+// 文件批次与分页状态（分页页码按模式分别记忆）
+let filePayload = null;
+let fileMeta = null;
+let detailPage = { cut: 1, saf: 1 };
+let pageSize = 100;
+let resultSource = null;
 
 /* ---------------- 工具 ---------------- */
 
@@ -171,6 +182,10 @@ function showError(msg) {
   const box = $('#error-box');
   box.hidden = false;
   box.textContent = msg;
+  // 校验失败时不清理 lastResult：上一批成功结果仍留在页面上可查看。
+  if (box && typeof box.scrollIntoView === 'function') {
+    box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
 }
 function hideError() {
   const box = $('#error-box');
@@ -246,6 +261,20 @@ function kpiCard(modeKey, s) {
 
 function renderResults(data) {
   lastResult = data;
+  detailPage = { cut: 1, saf: 1 };
+  const badge = $('#result-source');
+  if (resultSource) {
+    badge.hidden = false;
+    if (resultSource.type === 'file') {
+      badge.className = 'source-badge source-file';
+      badge.textContent = `📄 文件批次：${resultSource.name} · ${data.results.cut.summary.total} 帧 × 2 模式`;
+    } else {
+      badge.className = 'source-badge source-form';
+      badge.textContent = `📝 表单批次：${data.results.cut.summary.total} 帧 × 2 模式`;
+    }
+  } else {
+    badge.hidden = true;
+  }
   $('#compare-callout').innerHTML = buildCallout(data);
   $('#kpi-grid').innerHTML = ['cut', 'saf'].map((m) => kpiCard(m, data.results[m].summary)).join('');
   $('#results').hidden = false;
@@ -261,11 +290,22 @@ function renderDetail(mode) {
   });
   const res = lastResult.results[mode];
   const tMax = sharedTimeMax(lastResult);
+  const n = res.frames.length;
+  const large = n > FULL_CHART_MAX;
+  const chartHTML = large
+    ? overviewGanttSVG(res, tMax)
+    : ganttSVG(res, tMax);
+  const chartTitle = large
+    ? '大批次概览时序（按结局/入口合并绘制，单位 ms，两模式共用时间轴）'
+    : '逐帧收发时序（单位 ms，两种模式共用时间轴）';
+  const chartSub = large
+    ? `本批 ${n.toLocaleString()} 帧，逐帧甘特图节点过多，此处把出口发送区间按结局合并为色带、入线接收按入口合并、丢弃点按结局合并为刻度；单帧精确时刻请看下方分页明细表（可翻页/调每页行数）。`
+    : '每帧上行细条为入线接收区间（左端竖线为 14 字节帧头收齐时刻）；下行粗条为出口连续发送区间；✕ 为丢弃点。悬停色块可见精确时刻与原因。';
   const panel = $('#tab-panel');
   panel.innerHTML = `
     <div class="chart-block">
-      <p class="chart-title">逐帧收发时序（单位 ms，两种模式共用时间轴）</p>
-      <p class="chart-sub">每帧上行细条为入线接收区间（左端竖线为 14 字节帧头收齐时刻）；下行粗条为出口连续发送区间；✕ 为丢弃点。悬停色块可见精确时刻与原因。</p>
+      <p class="chart-title">${chartTitle}</p>
+      <p class="chart-sub">${chartSub}</p>
       <div class="legend">
         <span class="legend-item"><span class="legend-swatch" style="background:${PORT_COLORS.A};opacity:.45"></span>入口 A 接收</span>
         <span class="legend-item"><span class="legend-swatch" style="background:${PORT_COLORS.B};opacity:.45"></span>入口 B 接收</span>
@@ -275,7 +315,7 @@ function renderDetail(mode) {
         <span class="legend-item"><span class="legend-swatch" style="background:${STATUS_META.evicted.bar}"></span>抢占丢弃</span>
         <span class="legend-item"><span class="legend-swatch" style="background:${STATUS_META.full_new.bar}"></span>槽满丢新</span>
       </div>
-      <div class="svg-scroll">${ganttSVG(res, tMax)}</div>
+      <div class="svg-scroll">${chartHTML}</div>
     </div>
     <div class="chart-block">
       <p class="chart-title">共享缓冲槽占用曲线</p>
@@ -283,9 +323,11 @@ function renderDetail(mode) {
       <div class="svg-scroll">${occupancySVG(res, tMax)}</div>
     </div>
     <div class="chart-block">
-      <p class="chart-title">逐帧明细</p>
-      <div class="table-wrap">${detailTableHTML(res)}</div>
+      <p class="chart-title">逐帧明细 <span class="chart-count">（共 ${n.toLocaleString()} 帧，分页显示）</span></p>
+      <div class="table-wrap" id="detail-table-wrap"><div id="detail-table-slot"></div></div>
+      <div id="detail-pager-slot"></div>
     </div>`;
+  renderDetailTable();
 }
 
 /* ---------------- SVG 甘特图 ---------------- */
@@ -368,6 +410,99 @@ function ganttSVG(res, tMax) {
   return svg;
 }
 
+/* ---------------- 大批次概览时序（按状态/入口合并路径，O(n) 节点） ---------------- */
+
+function overviewGanttSVG(res, tMax) {
+  const frames = orderedFrames(res);
+  const W = 1080;
+  const LW = 70;
+  const R = 18;
+  const plotW = W - LW - R;
+  const H = 168;
+  const top = 14;
+  const axisGap = 30;
+  const X = (t) => LW + (Number(t) / tMax) * plotW;
+  const { ticks } = niceTicks(tMax, 10);
+
+  // 四条泳道的纵向中心
+  const laneA = 26;   // 入口 A 接收
+  const laneB = 44;   // 入口 B 接收
+  const laneTx = 72;  // 出口发送（按结局着色）
+  const laneDrop = 104; // 丢弃点刻度
+  const rxH = 7;
+  const txH = 16;
+
+  let svg = `<svg class="gantt overview" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeHtml(res.mode_label)}大批次概览时序图" xmlns="http://www.w3.org/2000/svg">`;
+  for (const tk of ticks) {
+    const x = X(tk);
+    svg += `<line class="grid-line" x1="${x.toFixed(1)}" y1="${top - 4}" x2="${x.toFixed(1)}" y2="${H - axisGap + 6}"/>`;
+    svg += `<text class="axis-label" x="${x.toFixed(1)}" y="${H - 10}" text-anchor="middle">${escapeHtml(fmtMs(tk))}</text>`;
+  }
+  svg += `<line x1="${LW}" y1="${H - axisGap + 6}" x2="${W - R}" y2="${H - axisGap + 6}" stroke="#94a3b8" stroke-width="1"/>`;
+
+  // 泳道底色与标签
+  const lanes = [
+    [laneA - rxH / 2 - 3, rxH + 6, '#f1f5f9', '入口 A 接收'],
+    [laneB - rxH / 2 - 3, rxH + 6, '#f1f5f9', '入口 B 接收'],
+    [laneTx - txH / 2 - 3, txH + 6, '#f8fafc', '出口发送'],
+    [laneDrop - 8, 16, '#f8fafc', '丢弃点'],
+  ];
+  for (const [y, h, fill, label] of lanes) {
+    svg += `<rect x="${LW}" y="${y}" width="${plotW}" height="${h}" rx="6" fill="${fill}"/>`;
+    svg += `<text class="gantt-label" x="10" y="${y + h / 2 + 4}" style="font-size:11px">${label}</text>`;
+  }
+
+  // 入线接收：按入口合并为单条 path（每帧一个矩形子路径）
+  for (const p of [0, 1]) {
+    const cy = p === 0 ? laneA : laneB;
+    const color = PORT_COLORS[p === 0 ? 'A' : 'B'];
+    let d = '';
+    let count = 0;
+    for (const f of frames) {
+      if (f.port_index !== p) continue;
+      const x = X(f.t0_ms);
+      const w = Math.max(0.6, X(f.rx_end_ms) - x);
+      const y = cy - rxH / 2;
+      d += `M${x.toFixed(2)} ${y.toFixed(1)}h${w.toFixed(2)}v${rxH}h${(-w).toFixed(2)}Z`;
+      count += 1;
+    }
+    svg += `<path d="${d}" fill="${color}" opacity="0.32" stroke="${color}" stroke-width="0.4"><title>入口 ${p === 0 ? 'A' : 'B'} 入线接收区间共 ${count} 帧（详见分页明细）</title></path>`;
+  }
+
+  // 出口发送：按结局状态各合并为一条 path
+  const txByStatus = new Map();
+  const dropByStatus = new Map();
+  for (const f of frames) {
+    if (f.tx_start_ms !== null && f.tx_end_ms !== null) {
+      let d = txByStatus.get(f.status) || '';
+      const x = X(f.tx_start_ms);
+      const w = Math.max(1.2, X(f.tx_end_ms) - x);
+      const y = laneTx - txH / 2;
+      d += `M${x.toFixed(2)} ${y.toFixed(1)}h${w.toFixed(2)}v${txH}h${(-w).toFixed(2)}Z`;
+      txByStatus.set(f.status, d);
+    } else {
+      const dt = f.drop_time_ms !== null ? f.drop_time_ms : f.t0_ms;
+      const x = X(dt);
+      let d = dropByStatus.get(f.status) || '';
+      // 小菱形/竖刻度：用 3px 竖线合并
+      d += `M${x.toFixed(2)} ${laneDrop - 5}v10`;
+      dropByStatus.set(f.status, d);
+    }
+  }
+  for (const [status, d] of txByStatus) {
+    const meta = STATUS_META[status] || STATUS_META.full_new;
+    svg += `<path d="${d}" fill="${meta.bar}" opacity="0.9"><title>${escapeHtml(meta.label)}：出口发送区间（同色合并，单帧时刻见明细）</title></path>`;
+  }
+  for (const [status, d] of dropByStatus) {
+    const meta = STATUS_META[status] || STATUS_META.full_new;
+    svg += `<path d="${d}" fill="none" stroke="${meta.bar}" stroke-width="1.4" stroke-linecap="round"><title>${escapeHtml(meta.label)}：丢弃时刻刻度（同色合并）</title></path>`;
+  }
+
+  svg += `<text class="axis-label" x="${W - R}" y="${H - 26}" text-anchor="end" style="font-size:11px;font-weight:700;fill:#334155">时间 (ms)</text>`;
+  svg += `</svg>`;
+  return svg;
+}
+
 /* ---------------- 槽位占用曲线 ---------------- */
 
 function occupancySVG(res, tMax) {
@@ -422,10 +557,9 @@ function occupancySVG(res, tMax) {
   return svg;
 }
 
-/* ---------------- 明细表 ---------------- */
+/* ---------------- 明细表（分页） ---------------- */
 
-function detailTableHTML(res) {
-  const rows = orderedFrames(res);
+function detailTableHTML(rows) {
   const body = rows.map((f) => {
     const st = STATUS_META[f.status] || { label: f.status_label };
     const reason = f.drop_reason
@@ -467,43 +601,206 @@ function detailTableHTML(res) {
   <p class="hint" style="margin:8px 2px 0">* 开传延迟 = 发送开始时刻 − 首字节到达时刻（含帧头接收与出口排队等待）。</p>`;
 }
 
+function pagerHTML(total, page, pages, size) {
+  const btn = (act, label, opts = {}) =>
+    `<button type="button" class="pager-btn" data-page="${act}" ${opts.disabled ? 'disabled' : ''} aria-label="${opts.aria || label}">${label}</button>`;
+  return `
+  <div class="pager">
+    <div class="pager-info">
+      共 <b>${total.toLocaleString()}</b> 帧 · 第 <b>${page}</b> / ${pages} 页 · 本页 ${(page - 1) * size + 1}–${Math.min(page * size, total)} 行
+    </div>
+    <div class="pager-controls">
+      <label class="pager-size">每页
+        <select id="page-size" aria-label="每页显示行数">
+          ${[50, 100, 200, 500].map((n) => `<option value="${n}"${n === size ? ' selected' : ''}>${n}</option>`).join('')}
+        </select> 行
+      </label>
+      ${btn('first', '« 首页', { disabled: page <= 1, aria: '第一页' })}
+      ${btn('prev', '‹ 上一页', { disabled: page <= 1, aria: '上一页' })}
+      <label class="pager-jump">跳至
+        <input id="page-jump" type="number" min="1" max="${pages}" value="${page}" inputmode="numeric" aria-label="跳转页码">
+        页
+      </label>
+      ${btn('next', '下一页 ›', { disabled: page >= pages, aria: '下一页' })}
+      ${btn('last', '末页 »', { disabled: page >= pages, aria: '最后一页' })}
+    </div>
+  </div>`;
+}
+
+function renderDetailTable() {
+  if (!lastResult) return;
+  const res = lastResult.results[activeMode];
+  const all = orderedFrames(res);
+  const total = all.length;
+  const size = pageSize;
+  const pages = Math.max(1, Math.ceil(total / size));
+  let page = Number(detailPage[activeMode]) || 1;
+  page = Math.min(Math.max(1, page), pages);
+  detailPage[activeMode] = page;
+  const slice = all.slice((page - 1) * size, page * size);
+  const slot = $('#detail-table-slot');
+  const pagerSlot = $('#detail-pager-slot');
+  if (slot) slot.innerHTML = detailTableHTML(slice);
+  if (pagerSlot) pagerSlot.innerHTML = pagerHTML(total, page, pages, size);
+  const jump = $('#page-jump');
+  if (jump) jump.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const v = parseInt(jump.value, 10);
+      if (Number.isFinite(v)) {
+        detailPage[activeMode] = Math.min(Math.max(1, v), pages);
+        renderDetailTable();
+      }
+    }
+  });
+}
+
 /* ---------------- 运行与事件绑定 ---------------- */
 
-async function runSimulation({ scroll = true } = {}) {
+async function runSimulation({ payload = null, source = 'form', scroll = true } = {}) {
   const seq = ++runSeq;
-  const btn = $('#btn-run');
-  const status = $('#run-status');
+  const isFile = source === 'file';
+  const btn = isFile ? $('#btn-file-run') : $('#btn-run');
+  const statusEl = isFile ? $('#file-status') : $('#run-status');
+  const bodyPayload = payload || collectPayload();
   btn.disabled = true;
-  status.textContent = '正在按离散事件推演两种模式…';
+  statusEl.textContent = isFile
+    ? '正在按离散事件推演文件批次的两种模式（大批次请稍候）…'
+    : '正在按离散事件推演两种模式…';
   hideError();
   try {
     const resp = await fetch('/api/simulate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(collectPayload()),
+      body: JSON.stringify(bodyPayload),
     });
     const data = await resp.json().catch(() => null);
     if (seq !== runSeq) return; // 已有更新的一次运行，本次结果作废
     if (!resp.ok || !data) {
+      // 校验/服务失败：不改动 lastResult 与 #results，上一批成功结果仍可查看
       showError((data && data.error) || `服务返回异常（HTTP ${resp.status}）`);
+      statusEl.textContent = '本次运行失败，仍显示上一批成功结果';
       return;
     }
+    resultSource = isFile
+      ? { type: 'file', name: (fileMeta && fileMeta.name) || '所选文件' }
+      : { type: 'form', name: null };
     renderResults(data);
-    status.textContent = `完成：${data.results.cut.summary.total} 帧 × 2 模式`;
+    const n = data.results.cut.summary.total;
+    statusEl.textContent = `完成：${n.toLocaleString()} 帧 × 2 模式${isFile ? `（文件 ${resultSource.name}）` : ''}`;
     if (scroll) {
       $('#results').scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   } catch (err) {
     if (seq !== runSeq) return;
     showError(`无法连接仿真服务（${err.message}）。请确认 Flask 已启动（docker compose up 或 python app.py）。`);
+    statusEl.textContent = '连接失败，仍显示上一批成功结果';
   } finally {
     if (seq === runSeq) {
       btn.disabled = false;
+      const fileBtn = $('#btn-file-run');
+      if (fileBtn) fileBtn.disabled = !filePayload;
       setTimeout(() => {
-        if (seq === runSeq) status.textContent = '';
-      }, 4000);
+        if (seq === runSeq) statusEl.textContent = '';
+      }, 5000);
     }
   }
+}
+
+/* ---------------- 批次文件选择 / 校验 ---------------- */
+
+function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function renderFileInfo() {
+  const info = $('#file-info');
+  if (!filePayload || !fileMeta) {
+    info.hidden = true;
+    info.textContent = '';
+    info.className = 'file-info';
+    return;
+  }
+  const frames = Array.isArray(filePayload.frames) ? filePayload.frames.length : 0;
+  const r = filePayload.rates || {};
+  info.hidden = false;
+  info.className = 'file-info file-ok';
+  info.innerHTML =
+    `已选择 <b>${escapeHtml(fileMeta.name)}</b>（${formatBytes(fileMeta.size)}）：` +
+    `<b>${frames.toLocaleString()}</b> 帧 · 速率 A/B/E = ` +
+    `${escapeHtml(String(r.a ?? '?'))}/${escapeHtml(String(r.b ?? '?'))}/${escapeHtml(String(r.e ?? '?'))} Mbps · ` +
+    `${escapeHtml(String(filePayload.slots ?? 4))} 槽 · 策略 ${escapeHtml(String(filePayload.policy || 'drop_new'))}` +
+    `<br><span class="hint">客户端预检通过；权威校验在服务端进行。运行后两模式汇总在上方 KPI 卡，逐帧明细在第 5 步分页查看。</span>`;
+}
+
+async function handleFileSelected(file) {
+  if (!file) return;
+  const info = $('#file-info');
+  const fail = (msg) => {
+    filePayload = null;
+    fileMeta = null;
+    $('#btn-file-run').disabled = true;
+    $('#btn-file-clear').hidden = true;
+    info.hidden = false;
+    info.className = 'file-info file-bad';
+    info.textContent = `文件「${file.name}」校验未通过：${msg}`;
+    // 关键：不清空 lastResult / 不隐藏 #results —— 上一批成功结果继续可看
+    showError(`文件校验失败：${msg}（文件：${file.name}）。页面仍保留上一批成功结果，可修改文件后重试。`);
+  };
+  try {
+    const text = await file.text();
+    let obj;
+    try {
+      obj = JSON.parse(text);
+    } catch (e) {
+      fail(`不是合法 JSON（${e.message}）`);
+      return;
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      fail('请求体必须是 JSON 对象（与 /api/simulate 请求同格式）');
+      return;
+    }
+    if (!obj.rates || typeof obj.rates !== 'object') {
+      fail('缺少 rates（需包含 a、b、e 三个速率）');
+      return;
+    }
+    if (!Array.isArray(obj.frames) || obj.frames.length === 0) {
+      fail('缺少非空 frames 数组');
+      return;
+    }
+    if (obj.frames.length > MAX_BATCH_FRAMES) {
+      fail(`单批最多 ${MAX_BATCH_FRAMES.toLocaleString()} 帧，该文件含 ${obj.frames.length.toLocaleString()} 帧，请拆分`);
+      return;
+    }
+    filePayload = obj;
+    fileMeta = { name: file.name, size: file.size };
+    renderFileInfo();
+    $('#btn-file-run').disabled = false;
+    $('#btn-file-clear').hidden = false;
+    hideError();
+  } catch (err) {
+    fail(err.message || String(err));
+  }
+}
+
+function clearSelectedFile() {
+  filePayload = null;
+  fileMeta = null;
+  const input = $('#batch-file');
+  if (input) input.value = '';
+  renderFileInfo();
+  $('#btn-file-run').disabled = true;
+  $('#btn-file-clear').hidden = true;
+  $('#file-status').textContent = '';
+}
+
+async function runFileSimulation() {
+  if (!filePayload) {
+    showError('请先选择一个现有请求格式的批次 JSON 文件。');
+    return;
+  }
+  await runSimulation({ payload: filePayload, source: 'file' });
 }
 
 async function loadSampleAndRun() {
@@ -529,6 +826,45 @@ function wireEvents() {
     $('#results').hidden = true;
     window.scrollTo({ top: 0, behavior: 'smooth' });
   });
+
+  // ---- 批次文件导入 ----
+  const fileInput = $('#batch-file');
+  const dropZone = $('#file-drop');
+  $('#btn-pick-file').addEventListener('click', (e) => {
+    e.stopPropagation();
+    fileInput.click();
+  });
+  dropZone.addEventListener('click', (e) => {
+    // 点在内部按钮上时由按钮自己的监听处理，避免弹两次文件框
+    if (e.target.closest('#btn-pick-file')) return;
+    fileInput.click();
+  });
+  dropZone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fileInput.click();
+    }
+  });
+  fileInput.addEventListener('change', () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (f) handleFileSelected(f);
+  });
+  ['dragenter', 'dragover'].forEach((ev) =>
+    dropZone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      dropZone.classList.add('drag-over');
+    }));
+  ['dragleave', 'dragend', 'drop'].forEach((ev) =>
+    dropZone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      dropZone.classList.remove('drag-over');
+    }));
+  dropZone.addEventListener('drop', (e) => {
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) handleFileSelected(f);
+  });
+  $('#btn-file-run').addEventListener('click', runFileSimulation);
+  $('#btn-file-clear').addEventListener('click', clearSelectedFile);
 
   $$('[data-add]').forEach((btn) => btn.addEventListener('click', () => {
     const p = btn.dataset.add;
@@ -570,6 +906,29 @@ function wireEvents() {
     const tab = e.target.closest('.tab');
     if (!tab || !lastResult) return;
     renderDetail(tab.dataset.mode);
+  });
+
+  // 分页器事件委托：表格与分页条随 renderDetail 重建，监听器挂在持久的 #tab-panel
+  $('#tab-panel').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-page]');
+    if (!btn || !lastResult) return;
+    const total = lastResult.results[activeMode].frames.length;
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const cur = Number(detailPage[activeMode]) || 1;
+    let p = cur;
+    if (btn.dataset.page === 'first') p = 1;
+    else if (btn.dataset.page === 'prev') p = cur - 1;
+    else if (btn.dataset.page === 'next') p = cur + 1;
+    else if (btn.dataset.page === 'last') p = pages;
+    detailPage[activeMode] = Math.min(Math.max(1, p), pages);
+    renderDetailTable();
+  });
+  $('#tab-panel').addEventListener('change', (e) => {
+    const sel = e.target.closest('#page-size');
+    if (!sel) return;
+    pageSize = Number(sel.value) || 100;
+    detailPage[activeMode] = 1;
+    renderDetailTable();
   });
 
   for (const id of ['rate-a', 'rate-b', 'rate-e', 'slots']) {

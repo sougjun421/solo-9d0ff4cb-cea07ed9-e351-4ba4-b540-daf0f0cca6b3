@@ -92,10 +92,40 @@
     <div id="error-box" class="error-box" hidden></div>
   </section>
 
-  <!-- ② 帧录入 -->
+  <!-- ② 批次文件导入（现有请求格式 JSON，单批 ≤ 20000 帧） -->
+  <section class="card" id="file-card">
+    <div class="card-head">
+      <h2><span class="step-no">2</span>选择相机帧记录 JSON 文件（长批次）</h2>
+      <span class="hint">文件即 <code>POST /api/simulate</code> 的现有请求格式：rates / slots / policy / frames；单批最多 20,000 帧，两种模式都会跑完</span>
+    </div>
+    <div class="file-drop" id="file-drop" tabindex="0" role="button"
+         aria-label="选择或拖入批次 JSON 文件">
+      <input type="file" id="batch-file" accept=".json,application/json" hidden>
+      <div class="file-drop-inner">
+        <svg class="file-icon" viewBox="0 0 24 24" width="34" height="34" aria-hidden="true">
+          <path d="M12 16V4m0 0L7 9m5-5l5 5" fill="none" stroke="#1d4ed8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="#1d4ed8" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <p class="file-drop-title">点击选择 JSON 文件，或把文件拖到此处</p>
+        <p class="hint" style="margin:2px 0 0">可选用 <code>sample_data.json</code> 或 <code>batches/</code> 下由 <code>scripts/generate_batches.py</code> 生成的 2 万帧核验批次</p>
+        <button class="btn" id="btn-pick-file" type="button">选择 JSON 文件…</button>
+        <p id="file-info" class="file-info" hidden></p>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="btn-file-run" class="btn primary" type="button" disabled>
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 1.5v13l11-6.5z" fill="currentColor"/></svg>
+        用所选文件运行两种模式
+      </button>
+      <button id="btn-file-clear" class="btn ghost" type="button" hidden>移除所选文件</button>
+      <span id="file-status" class="run-status" role="status" aria-live="polite"></span>
+    </div>
+  </section>
+
+  <!-- ③ 帧录入 -->
   <section class="card">
     <div class="card-head">
-      <h2><span class="step-no">2</span>按入口填写相机帧批次</h2>
+      <h2><span class="step-no">3</span>按入口填写相机帧批次</h2>
       <span class="hint">每行一帧：首字节到达时刻、字节数、CRC 是否正确；同一入口的帧接收时段不得重叠</span>
     </div>
     <div class="ports-grid">
@@ -134,20 +164,21 @@
     </div>
   </section>
 
-  <!-- ③ 结果 -->
+  <!-- ④ 结果 -->
   <section id="results" hidden>
     <section class="card">
       <div class="card-head">
-        <h2><span class="step-no">3</span>两模式对比概览</h2>
+        <h2><span class="step-no">4</span>两模式对比概览</h2>
         <span class="hint">坏帧在直通下可能已占用出口；存储转发下坏帧在 CRC 确认时即弃</span>
       </div>
+      <div class="result-source-row"><span id="result-source" class="source-badge" hidden></span></div>
       <div id="compare-callout" class="callout"></div>
       <div class="kpi-grid" id="kpi-grid"></div>
     </section>
 
     <section class="card">
       <div class="card-head card-head-tabs">
-        <h2><span class="step-no">4</span>逐帧时序图与明细表</h2>
+        <h2><span class="step-no">5</span>逐帧时序图与明细表 <span class="pager-scope-hint">（大批次明细自动分页）</span></h2>
         <div class="tabs" id="mode-tabs" role="tablist">
           <button class="tab active" data-mode="cut" role="tab" aria-selected="true" type="button">边收边发（直通）</button>
           <button class="tab" data-mode="saf" role="tab" aria-selected="false" type="button">收齐再发（存储转发）</button>

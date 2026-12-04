@@ -27,6 +27,9 @@
 
 * { box-sizing: border-box; }
 
+/* hidden 属性必须始终隐藏（组件类的 display 不得覆盖 UA 的 [hidden]） */
+[hidden] { display: none !important; }
+
 html { -webkit-text-size-adjust: 100%; }
 
 body {
@@ -446,6 +449,106 @@ tr.row-bad_receiver_drop { background: #fff7f7; }
 tr.row-bad_pre_drop { background: #fffdf5; }
 tr.row-full_new, tr.row-evicted { background: #fafafa; }
 
+/* ---------------- 批次文件导入 ---------------- */
+.file-drop {
+  border: 2px dashed var(--line-strong);
+  border-radius: 14px;
+  background: #f8fafc;
+  padding: 22px 18px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, box-shadow .15s;
+  outline: none;
+}
+.file-drop:hover, .file-drop:focus-visible {
+  border-color: var(--primary);
+  background: #f0f6ff;
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, .12);
+}
+.file-drop.drag-over {
+  border-color: var(--primary);
+  border-style: solid;
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, .18);
+}
+.file-drop-inner { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.file-icon { margin-bottom: 2px; }
+.file-drop-title { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--ink-2); }
+.file-drop .btn { margin-top: 6px; }
+.file-info {
+  margin: 8px 0 0;
+  padding: 9px 13px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: left;
+  max-width: 860px;
+}
+.file-info.file-ok { background: var(--good-bg); border: 1px solid #86efac; color: #14532d; }
+.file-info.file-bad { background: var(--bad-bg); border: 1px solid #fca5a5; color: var(--bad); }
+.file-info code {
+  background: rgba(255,255,255,.7);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.result-source-row { margin: -4px 0 12px; }
+.source-badge {
+  display: inline-block;
+  font-size: 12.5px;
+  font-weight: 700;
+  padding: 5px 13px;
+  border-radius: 999px;
+}
+.source-badge.source-file { background: #eef2ff; border: 1px solid #c7d2fe; color: #3730a3; }
+.source-badge.source-form { background: #f1f5f9; border: 1px solid var(--line-strong); color: var(--ink-2); }
+.pager-scope-hint { font-size: 12px; font-weight: 500; color: var(--muted); }
+.chart-count { font-size: 12px; font-weight: 500; color: var(--muted); }
+
+/* ---------------- 明细分页 ---------------- */
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f8fafc;
+}
+.pager-info { font-size: 12.8px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.pager-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pager-btn {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: #fff;
+  color: var(--ink-2);
+  font-size: 12.8px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.pager-btn:hover:not(:disabled) { border-color: var(--primary); color: var(--primary-dark); background: #f8faff; }
+.pager-btn:disabled { opacity: .45; cursor: not-allowed; }
+.pager-size, .pager-jump { font-size: 12.8px; color: var(--ink-2); display: inline-flex; align-items: center; gap: 5px; }
+.pager-size select, .pager-jump input {
+  padding: 5px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  font-size: 12.8px;
+  background: #fff;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.pager-jump input { width: 62px; text-align: center; }
+.pager-size select:focus, .pager-jump input:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 2px rgba(37,99,235,.15); }
+
 /* ---------------- 说明 / 页脚 ---------------- */
 .notes-card details summary {
   cursor: pointer;
@@ -484,4 +587,6 @@ tr.row-full_new, tr.row-evicted { background: #fafafa; }
   .card { padding: 16px; }
   .card-head-tabs { flex-direction: column; align-items: stretch; }
   .tabs { align-self: flex-start; overflow-x: auto; max-width: 100%; }
+  .pager { flex-direction: column; align-items: stretch; }
+  .pager-controls { justify-content: center; }
 }
